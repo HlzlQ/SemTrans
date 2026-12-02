@@ -1,0 +1,76 @@
+# SemTrans smoke configuration: small model, few samples, few steps.
+#
+# Purpose: exercise the *entire* pipeline (Stage I training -> Stage II
+# translation -> Stage III sampling/verification/retraining -> evaluation) on a
+# single consumer GPU (or CPU) in minutes.  Only the sample counts, generation
+# budgets and model size are reduced; no stage is bypassed and all verification
+# is still real javac/java execution.
+#
+# Numbers produced with this configuration are NOT comparable to the paper.
+
+model:
+  base_model: "Qwen/Qwen2.5-Coder-0.5B-Instruct"
+  device: "cuda"
+  dtype: "bfloat16"
+  max_length: 1024
+  use_chat_template: true
+  seed: 42
+
+training:
+  optim: "adamw_torch"
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.03
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 4
+  max_grad_norm: 1.0
+  bf16: true
+  save_steps: 100000
+  logging_steps: 1
+
+stage1:
+  lambda_weight: 1.0
+  num_epochs: 1
+  num_samples: 48            # PyX records used (16 per task type approximately)
+  max_steps: 6               # optimizer steps
+  output_dir: "./outputs/smoke/stage1"
+  use_chat_template: true
+
+stage2:
+  temperature: 0.2
+  max_new_tokens: 1024     # enough for the small model's verbose R_plan + code
+  use_chat_template: true
+  sample_source_file: "examples/samples/sample_add.py"
+
+stage3:
+  num_iterations: 1
+  num_tasks: 5               # tasks drawn from D2 (fewer than the 7,447 pool)
+  t_low: 0.2
+  t_high: 0.8
+  k_exploration: 2           # K reduced from 5 to keep the smoke run short
+  t_max_repair: 1            # T reduced from 3
+  experience_replay_ratio: 0.1
+  reconstruct_rationale: true
+  retrain_from_base: true
+  num_epochs: 1
+  max_steps: 4
+  max_new_tokens: 512
+  output_dir: "./outputs/smoke/stage3"
+
+data:
+  pyx_dataset: "data/PyX/pyx.jsonl"
+  d2_dataset: "data/D2.jsonl"
+  humaneval_x_java: "evaluation_dataset/ZhipuAI/humaneval-x/data/java/data/humaneval.jsonl"
+  humaneval_x_python: "evaluation_dataset/ZhipuAI/humaneval-x/data/python/data/humaneval.jsonl"
+
+evaluation:
+  benchmarks:
+    - "HumanEval-X"
+  metrics:
+    - "CA@1"
+  compile_timeout: 60
+  run_timeout: 20
+  smoke_num_tasks: 5

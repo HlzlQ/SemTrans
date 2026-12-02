@@ -130,11 +130,16 @@ checkpoints/
 *.bin
 *.ckpt
 
-# Data files
-data/
-*.jsonl
-*.json
-*.csv
+# Generated data-construction artifacts and caches
+data/.task_pool_cache.json
+data/*translation_attempts*.jsonl
+data/*_verified*.jsonl
+data/*_failures*.jsonl
+data/*_summary*.json
+data/**/*.shard*.jsonl
+data/**/*.shard*.json
+
+# Bundled datasets under data/ and evaluation_dataset/ are intentionally tracked.
 
 # Outputs
 outputs/

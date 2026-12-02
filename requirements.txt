@@ -1,9 +1,28 @@
+# Core runtime dependencies for SemTrans.
+# Versions are the ones the released pipeline was validated with; lower bounds
+# are given where the API used is stable across releases.
+
+# Deep learning / model stack
 torch>=2.0.0
-transformers>=4.35.0
-accelerate>=0.24.0
-datasets>=2.14.0
+transformers>=4.40.0        # Trainer/TrainingArguments API used by Stages I and III
+accelerate>=0.24.0          # device placement and mixed precision
+
+# Configuration (imported as `yaml`)
+PyYAML>=6.0
+
+# Decontamination (MinHash LSH, Section "Data" of the paper)
+datasketch>=1.6.0
+scipy>=1.10.0               # required by datasketch's MinHash
+numpy>=1.24.0
+
+# Tokenizer / model assets
 sentencepiece>=0.1.99
 protobuf>=3.20.0
-numpy>=1.24.0
+
+# Utilities
 tqdm>=4.65.0
 scikit-learn>=1.3.0
+anthropic>=0.39.0            # GLM test construction through the Anthropic-compatible API
+
+# Testing
+pytest>=7.0.0

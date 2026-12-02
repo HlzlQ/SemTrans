@@ -1,0 +1,92 @@
+# 3-GPU fallback variant of full_4gpu_config.yaml (prepared 2026-11-06, NOT yet approved/run).
+# ZeRO-2 over 3 ranks: per-rank optimizer/grad shard larger; OOM risk at ~75GB peak.
+# Use only if a 4th GPU cannot be freed. Effective batch 63 vs paper 64 -- document in paper.
+# SemTrans full-run configuration: paper settings on 4 GPUs (DDP + ZeRO-2).
+#
+# Identical hyperparameters to configs/default_config.yaml (the paper's
+# Section "Experiments" setting: Qwen2.5-Coder-7B-Instruct, full-parameter
+# fine-tuning, AdamW lr 1e-5, cosine schedule, 3% warm-up, effective batch 64,
+# max sequence length 4096, BF16).  The only additions are the multi-GPU
+# plumbing verified in the smoke runs:
+#
+#   * training.deepspeed  -> ZeRO-2 bf16 (optimizer states/gradients sharded
+#     across ranks; mathematically equivalent to single-card AdamW, required
+#     because full-parameter DDP peaks at ~78.5 GB/rank on 80 GB cards);
+#   * gradient_checkpointing -> activation memory headroom.
+#
+# Launch (4 free cards, avoiding the occupied GPUs 0-1):
+#   export PYTHONPATH="$PWD"
+#   CUDA_VISIBLE_DEVICES=2,3,4,5 torchrun --nproc_per_node=4 \
+#       --master_port=29610 scripts/train.py --config configs/full_4gpu_config.yaml \
+#       --stage all
+
+model:
+  base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
+  device: "cuda"
+  dtype: "bfloat16"
+  max_length: 4096
+  use_chat_template: true
+  seed: 42
+
+training:
+  optim: "adamw_torch"
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.03
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 21   # 1 x 21 x 3 ranks = effective batch 63 (closest to 64 with 3 ranks; deviation documented)
+  max_grad_norm: 1.0
+  bf16: true
+  save_steps: 1000
+  logging_steps: 20
+  deepspeed: "configs/deepspeed_zero2_bf16.json"
+
+stage1:
+  lambda_weight: 1.0
+  num_epochs: 2
+  output_dir: "./models/stage1_warmup"
+  use_chat_template: true
+  gradient_checkpointing: true
+
+stage2:
+  temperature: 0.2
+  max_new_tokens: 1600
+  use_chat_template: true
+
+stage3:
+  num_iterations: 5
+  # Resume from the newest completed iteration and from per-rank sampling
+  # checkpoints after a crash; harmless on a fresh run (no state to resume).
+  resume: true
+  t_low: 0.2
+  t_high: 0.8
+  k_exploration: 5
+  t_max_repair: 3
+  experience_replay_ratio: 0.1
+  reconstruct_rationale: true
+  retrain_from_base: true
+  num_epochs: 1
+  max_new_tokens: 1600
+  gradient_checkpointing: true
+  output_dir: "./models/self_training_3gpu"
+
+data:
+  pyx_dataset: "data/PyX/pyx.jsonl"
+  d2_dataset: "data/D2.jsonl"
+  humaneval_x_java: "evaluation_dataset/ZhipuAI/humaneval-x/data/java/data/humaneval.jsonl"
+  humaneval_x_python: "evaluation_dataset/ZhipuAI/humaneval-x/data/python/data/humaneval.jsonl"
+  transcoder: "evaluation_dataset/TransCoder_cleaned"
+  codenet: "evaluation_dataset/codenet"
+
+evaluation:
+  benchmarks:
+    - "HumanEval-X"
+    - "TransCoder"
+    - "CodeNet"
+  metrics:
+    - "CA@1"
+  compile_timeout: 60
+  run_timeout: 20

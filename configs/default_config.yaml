@@ -1,50 +1,90 @@
-# SemTrans Configuration
+# SemTrans default configuration.
+#
+# These values are the paper's experimental setting (Section "Experiments"):
+# Qwen2.5-Coder-7B-Instruct, full-parameter fine-tuning, AdamW with a peak
+# learning rate of 1e-5, linear warm-up over the first 3% of steps followed by
+# cosine decay, effective batch size 64 (2 per device x 32 accumulation steps),
+# maximum sequence length 4096, BF16.
+#
+# For a quick end-to-end run use configs/smoke_config.yaml instead.
 
-# Model settings
 model:
   base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
-  device: "cuda"  # or "cpu"
-  torch_dtype: "float16"  # or "float32"
+  device: "cuda"
+  dtype: "bfloat16"        # bf16 mixed precision, as in the paper
+  max_length: 4096
+  use_chat_template: true  # apply the instruct model's chat template
+  seed: 42
 
-# Stage I: Execution Semantics Warm-up
+# Optimisation settings shared by Stages I and III.
+training:
+  optim: "adamw_torch"
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.03
+  per_device_batch_size: 2
+  gradient_accumulation_steps: 32   # effective batch size = 64
+  max_grad_norm: 1.0
+  bf16: true
+  save_steps: 1000
+  logging_steps: 20
+
+# Stage I: execution-semantics warm-up on PyX.
 stage1:
-  lambda_weight: 1.0
+  lambda_weight: 1.0               # lambda = 1, equal task weighting
   num_epochs: 2
-  batch_size: 4
-  learning_rate: 2.0e-5
-  save_steps: 500
   output_dir: "./models/stage1_warmup"
+  use_chat_template: true
+  # Ablation arms (reviewer concern #7):
+  #   control_mode: "full"        -> proposed three-task warm-up (default)
+  #   control_mode: "intent_only" -> code-only control (NL->code only)
+  #   match_tokens: true          -> resample toward the full arm's encoded
+  #                                  input-token budget; whole samples may overshoot
+  control_mode: "full"
+  match_tokens: false
 
-# Stage II: Structured Reasoning
+# Stage II: structured reasoning (no parameter updates).
 stage2:
   temperature: 0.2
-  max_length: 2048
+  max_new_tokens: 1600
+  use_chat_template: true
 
-# Stage III: Self-Training
+# Stage III: self-training with execution feedback.
 stage3:
   num_iterations: 5
-  t_low: 0.2
-  t_high: 0.8
-  k_exploration: 5
-  t_max_repair: 3
-  experience_replay_ratio: 0.1
-  batch_size: 4
-  learning_rate: 2.0e-5
-  num_epochs: 2
+  t_low: 0.2                       # low-temperature direct attempt
+  t_high: 0.8                      # high-temperature exploration
+  k_exploration: 5                 # K candidates per hard sample
+  t_max_repair: 3                  # at most T repair rounds
+  experience_replay_ratio: 0.1     # 10% Stage I replay
+  reconstruct_rationale: true      # set false for the no-reconstruction ablation
+  retrain_from_base: true           # false initializes each iteration from M_(i-1)
+  num_epochs: 1
+  max_new_tokens: 1600
   output_dir: "./models/self_training"
 
-# Data paths
+# Data locations. Relative paths are resolved against the repository root.
 data:
-  pyx_dataset: "data/pyx_dataset.jsonl"
-  translation_tasks: "data/translation_tasks.jsonl"
-  test_set: "data/test_set.jsonl"
+  pyx_dataset: "data/PyX/pyx.jsonl"                  # 93,456 records
+  d2_dataset: "data/D2.jsonl"            # 7,447 Python->Java tasks
+  humaneval_x_java: "evaluation_dataset/ZhipuAI/humaneval-x/data/java/data/humaneval.jsonl"
+  humaneval_x_cpp: "evaluation_dataset/ZhipuAI/humaneval-x/data/cpp/data/humaneval.jsonl"
+  humaneval_x_python: "evaluation_dataset/ZhipuAI/humaneval-x/data/python/data/humaneval.jsonl"
+  transcoder: "evaluation_dataset/TransCoder_cleaned"
+  codenet: "evaluation_dataset/codenet"
+  # Optional: used by the decontamination check to prove the pipeline runs.
+  decontamination_reference: "data/D2.jsonl"
 
-# Evaluation
+# Evaluation.
 evaluation:
   benchmarks:
     - "HumanEval-X"
     - "TransCoder"
     - "CodeNet"
   metrics:
-    - "pass@1"
-    - "accuracy"
+    - "CA@1"
+  compile_timeout: 60
+  run_timeout: 20

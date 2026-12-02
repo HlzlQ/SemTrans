@@ -1,18 +1,45 @@
 """
-Stage I: Execution Semantics Warm-up
+Stage I: Execution Semantics Warm-up.
 
-This module implements the first stage of SemTrans, which trains the model
-to understand execution semantics through multi-task learning using PyX dataset:
-1. NL-to-code generation (intent alignment)
-2. Forward execution simulation
-3. Backward abstraction reasoning
+Multi-task full-parameter fine-tuning on the PyX corpus.  The joint objective is
+
+    L_I(theta) = L_intent + lambda * (L_fwd + L_bwd)
+
+with three task-specific prompts (see :mod:`semtrans.prompts`):
+
+1. **Intent alignment** -- ``nl`` -> Python implementation.
+2. **Forward execution simulation** -- code + concrete input -> execution
+   monologue + the resulting output.
+3. **Backward abstraction reasoning** -- code + expected output -> reasoning
+   monologue + one input that produces that output.
+
+PyX stores exactly one of ``nl`` / ``fwd_mnl`` / ``bwd_mnl`` per record, so each
+record yields exactly one sample; the conversion lives in
+:func:`semtrans.utils.data_utils.build_stage1_samples`.  The output of this stage
+is the base model M0 used by Stages II and III.
 """
 
-import torch
-from torch.utils.data import Dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, Trainer
-from typing import Dict, List, Optional
+from __future__ import annotations
+
 import logging
+from typing import Dict, List, Optional, Sequence
+
+import torch
+from transformers import Trainer, TrainingArguments
+
+from semtrans.utils.data_utils import (
+    DataCollatorForCausalLM,
+    build_stage1_samples,
+    make_lm_dataset,
+    summarize_samples,
+)
+from semtrans.utils.model_utils import (
+    has_chat_template,
+    load_model,
+    load_tokenizer,
+    resolve_device,
+    resolve_dtype,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -20,233 +47,234 @@ logger = logging.getLogger(__name__)
 
 class ExecutionSemanticsWarmup:
     """
-    Stage I: Execution Semantics Warm-up
-    
-    Trains the model to understand program execution through multi-task learning
-    using the PyX dataset directly.
+    Stage I: execution-semantics warm-up over the PyX corpus.
+
+    Example:
+        >>> warmup = ExecutionSemanticsWarmup(model_name="Qwen/Qwen2.5-Coder-7B-Instruct")
+        >>> samples = warmup.prepare_pyx_data(pyx_records)
+        >>> warmup.train(samples, output_dir="models/stage1")   # doctest: +SKIP
     """
-    
+
     def __init__(
         self,
         model_name: str = "Qwen/Qwen2.5-Coder-7B-Instruct",
         lambda_weight: float = 1.0,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu"
+        device: Optional[str] = None,
+        dtype: Optional[str] = None,
+        load_model_now: bool = True,
+        gradient_checkpointing: bool = False,
     ):
         """
-        Initialize the warmup stage.
-        
         Args:
-            model_name: Base model to use
-            lambda_weight: Weight for execution reasoning tasks (λ in paper)
-            device: Device to use for training
+            model_name: Base checkpoint (HuggingFace id or local path).
+            lambda_weight: Weight ``lambda`` of the forward/backward losses.
+            device: Torch device; defaults to CUDA when available.
+            dtype: One of ``float32``/``float16``/``bfloat16``; defaults to bf16
+                on CUDA and fp32 on CPU.
+            load_model_now: Load model weights immediately.  Set to False to only
+                prepare data (useful for cheap schema checks).
+            gradient_checkpointing: Enable activation checkpointing for training.
         """
         self.model_name = model_name
         self.lambda_weight = lambda_weight
-        self.device = device
-        
-        logger.info(f"Loading model: {model_name}")
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-            device_map="auto"
-        )
-        
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-    
-    def prepare_pyx_data(self, pyx_samples: List[Dict]) -> List[Dict]:
+        self.device = resolve_device(device)
+        self.dtype = resolve_dtype(dtype, self.device)
+        self.gradient_checkpointing = gradient_checkpointing
+
+        logger.info("Loading tokenizer: %s", model_name)
+        self.tokenizer = load_tokenizer(model_name, padding_side="right")
+        self.model = None
+        if load_model_now:
+            logger.info("Loading model %s on %s (%s)", model_name, self.device, self.dtype)
+            self.model = load_model(
+                model_name,
+                device=self.device,
+                dtype=self.dtype,
+                for_training=True,
+                gradient_checkpointing=gradient_checkpointing,
+            )
+
+    # ------------------------------------------------------------------
+    # Data preparation
+    # ------------------------------------------------------------------
+    def prepare_pyx_data(
+        self,
+        pyx_samples: Sequence[Dict],
+        task_types: Optional[Sequence[str]] = None,
+    ) -> List[Dict]:
         """
-        Prepare PyX dataset for multi-task training.
-        
-        PyX dataset format:
-        {
-            "task_id": str,
-            "prompt": str,  # Natural language description
-            "code": str,    # Python code
-            "test_list": List[str],  # Test cases
-            "monologue": str  # Execution trace/reasoning
-        }
-        
+        Convert PyX records into the three Stage I task formats.
+
         Args:
-            pyx_samples: List of PyX dataset samples
-            
+            pyx_samples: PyX records with ``id``/``nl``/``fwd_mnl``/``bwd_mnl``/
+                ``response``.
+            task_types: Optional subset of ``intent``/``forward``/``backward``.
+
         Returns:
-            Formatted training samples for all three tasks
+            Samples with ``id``, ``task_type``, ``prompt``, ``completion`` and
+            ``weight``.
         """
-        formatted_samples = []
-        
-        for sample in pyx_samples:
-            prompt = sample.get('prompt', '')
-            code = sample.get('code', '')
-            monologue = sample.get('monologue', '')
-            test_list = sample.get('test_list', [])
-            
-            # Task 1: NL-to-code generation (intent alignment)
-            if prompt and code:
-                intent_input = f"# Task: {prompt}\n# Generate Python code:\n"
-                formatted_samples.append({
-                    "input": intent_input,
-                    "output": code,
-                    "task_type": "intent",
-                    "weight": 1.0
-                })
-            
-            # Task 2: Forward execution simulation
-            if code and monologue:
-                forward_input = f"# Simulate the execution of this code:\n{code}\n\n# Execution trace:\n"
-                formatted_samples.append({
-                    "input": forward_input,
-                    "output": monologue,
-                    "task_type": "forward",
-                    "weight": self.lambda_weight
-                })
-            
-            # Task 3: Backward abstraction reasoning
-            # Extract test cases as examples of input-output behavior
-            if code and test_list and len(test_list) > 0:
-                test_example = test_list[0] if test_list else ""
-                backward_input = f"# Given this code:\n{code}\n\n# Example test: {test_example}\n# Infer the preconditions and constraints:\n"
-                backward_output = f"The function should handle: {prompt}" if prompt else "Standard input validation required."
-                formatted_samples.append({
-                    "input": backward_input,
-                    "output": backward_output,
-                    "task_type": "backward",
-                    "weight": self.lambda_weight
-                })
-        
-        return formatted_samples
-    
+        samples = build_stage1_samples(
+            pyx_samples,
+            lambda_weight=self.lambda_weight,
+            task_types=task_types,
+        )
+        counts = summarize_samples(samples)
+        logger.info(
+            "Prepared Stage I samples: intent=%d forward=%d backward=%d (total=%d)",
+            counts["intent"],
+            counts["forward"],
+            counts["backward"],
+            counts["total"],
+        )
+        for task_type in ("intent", "forward", "backward"):
+            if counts[task_type] == 0:
+                logger.warning("No samples for task type %r", task_type)
+        return samples
+
+    # ------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------
     def train(
         self,
-        pyx_data: List[Dict],
+        pyx_data: Optional[Sequence[Dict]] = None,
         output_dir: str = "./models/stage1_warmup",
         num_epochs: int = 2,
-        batch_size: int = 4,
-        learning_rate: float = 2e-5,
+        batch_size: int = 2,
+        gradient_accumulation_steps: int = 32,
+        learning_rate: float = 1e-5,
         save_steps: int = 500,
-        max_length: int = 2048
-    ):
+        max_length: int = 4096,
+        warmup_ratio: float = 0.03,
+        weight_decay: float = 0.01,
+        logging_steps: int = 10,
+        max_steps: int = -1,
+        samples: Optional[Sequence[Dict]] = None,
+        use_chat_template: Optional[bool] = None,
+        seed: int = 42,
+        deepspeed: Optional[str] = None,
+    ) -> Trainer:
         """
-        Train the model on PyX dataset with multi-task learning.
-        
+        Fine-tune the model on the three PyX tasks.
+
         Args:
-            pyx_data: PyX dataset samples
-            output_dir: Directory to save the trained model
-            num_epochs: Number of training epochs
-            batch_size: Training batch size
-            learning_rate: Learning rate
-            save_steps: Save checkpoint every N steps
-            max_length: Maximum sequence length
+            pyx_data: Raw PyX records; converted on the fly.
+            output_dir: Directory for the checkpoint and logs.
+            num_epochs: Number of training epochs.
+            batch_size: Per-device micro batch size.
+            gradient_accumulation_steps: Accumulation steps (per-device batch x
+                accumulation is the effective batch size).
+            learning_rate: Peak learning rate.
+            save_steps: Checkpoint interval.
+            max_length: Maximum sequence length.
+            warmup_ratio: Fraction of steps used for linear warm-up.
+            weight_decay: AdamW weight decay.
+            logging_steps: Logging interval.
+            max_steps: Cap on optimizer steps (``-1`` = derive from epochs).
+            samples: Pre-formatted samples from :meth:`prepare_pyx_data`; when
+                given, ``pyx_data`` may be omitted.
+            use_chat_template: Override chat-template detection.
+            seed: Training seed.
+
+        Returns:
+            The fitted ``Trainer``.
+
+        Raises:
+            ValueError: If neither ``samples`` nor ``pyx_data`` is provided, or if
+                no samples could be constructed.
         """
-        logger.info("Preparing PyX training data...")
-        
-        # Prepare all data from PyX dataset
-        all_samples = self.prepare_pyx_data(pyx_data)
-        
-        # Count samples by task type
-        intent_count = sum(1 for s in all_samples if s['task_type'] == 'intent')
-        forward_count = sum(1 for s in all_samples if s['task_type'] == 'forward')
-        backward_count = sum(1 for s in all_samples if s['task_type'] == 'backward')
-        
-        logger.info(f"Total training samples: {len(all_samples)}")
-        logger.info(f"  - Intent (NL-to-code): {intent_count}")
-        logger.info(f"  - Forward (execution simulation): {forward_count}")
-        logger.info(f"  - Backward (abstraction reasoning): {backward_count}")
-        
-        # Create dataset
-        class PyXWarmupDataset(Dataset):
-            """Dataset for PyX multi-task training."""
-            
-            def __init__(self, samples, tokenizer, max_length=2048):
-                self.samples = samples
-                self.tokenizer = tokenizer
-                self.max_length = max_length
-            
-            def __len__(self):
-                return len(self.samples)
-            
-            def __getitem__(self, idx):
-                sample = self.samples[idx]
-                
-                # Combine input and output
-                full_text = sample["input"] + sample["output"]
-                
-                # Tokenize
-                tokenized = self.tokenizer(
-                    full_text,
-                    padding="max_length",
-                    truncation=True,
-                    max_length=self.max_length,
-                    return_tensors="pt"
-                )
-                
-                # Create labels (same as input_ids for causal LM)
-                labels = tokenized["input_ids"].clone()
-                
-                # Mask the input part (only compute loss on output)
-                input_text = sample["input"]
-                input_tokens = self.tokenizer(
-                    input_text,
-                    truncation=True,
-                    max_length=self.max_length
-                )
-                input_length = len(input_tokens["input_ids"])
-                labels[0, :input_length] = -100  # Ignore loss for input tokens
-                
-                return {
-                    "input_ids": tokenized["input_ids"].squeeze(),
-                    "attention_mask": tokenized["attention_mask"].squeeze(),
-                    "labels": labels.squeeze()
-                }
-        
-        dataset = PyXWarmupDataset(all_samples, self.tokenizer, max_length)
-        
-        # Training arguments
+        if self.model is None:
+            logger.info("Model not loaded yet; loading %s", self.model_name)
+            self.model = load_model(
+                self.model_name,
+                device=self.device,
+                dtype=self.dtype,
+                for_training=True,
+                gradient_checkpointing=self.gradient_checkpointing,
+            )
+
+        if samples is None:
+            if pyx_data is None:
+                raise ValueError("provide either `samples` or `pyx_data`")
+            samples = self.prepare_pyx_data(pyx_data)
+        if not samples:
+            raise ValueError(
+                "no Stage I training samples were produced; check the PyX schema"
+            )
+
+        if use_chat_template is None:
+            use_chat_template = has_chat_template(self.tokenizer)
+
+        dataset = make_lm_dataset(
+            samples,
+            self.tokenizer,
+            max_length=max_length,
+            use_chat_template=use_chat_template,
+            weight_key="weight",
+        )
+        collator = DataCollatorForCausalLM(self.tokenizer)
+
         training_args = TrainingArguments(
             output_dir=output_dir,
             num_train_epochs=num_epochs,
+            max_steps=max_steps,
             per_device_train_batch_size=batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
             learning_rate=learning_rate,
+            lr_scheduler_type="cosine",
+            warmup_ratio=warmup_ratio,
+            weight_decay=weight_decay,
+            optim="adamw_torch",
+            max_grad_norm=1.0,
+            bf16=self.dtype == torch.bfloat16,
+            fp16=self.dtype == torch.float16,
+            logging_steps=logging_steps,
             save_steps=save_steps,
-            save_total_limit=3,
-            logging_steps=100,
-            logging_dir=f"{output_dir}/logs",
-            fp16=torch.cuda.is_available(),
-            gradient_accumulation_steps=2,
-            warmup_steps=100,
-            weight_decay=0.01,
-            report_to="none",
+            save_total_limit=2,
             save_strategy="steps",
-            evaluation_strategy="no"
+            eval_strategy="no",
+            report_to="none",
+            seed=seed,
+            data_seed=seed,
+            remove_unused_columns=False,
+            gradient_checkpointing=self.gradient_checkpointing,
+            deepspeed=deepspeed,
         )
-        
-        # Create trainer
+
         trainer = Trainer(
             model=self.model,
             args=training_args,
             train_dataset=dataset,
-            tokenizer=self.tokenizer
+            data_collator=collator,
+            processing_class=self.tokenizer,
         )
-        
-        logger.info("Starting Stage I training with PyX dataset...")
-        logger.info(f"Training configuration:")
-        logger.info(f"  - Epochs: {num_epochs}")
-        logger.info(f"  - Batch size: {batch_size}")
-        logger.info(f"  - Learning rate: {learning_rate}")
-        logger.info(f"  - Lambda weight: {self.lambda_weight}")
-        
+
+        logger.info(
+            "Stage I training: %d samples, %d epochs, lr=%g, batch=%dx%d, max_len=%d, lambda=%g",
+            len(samples),
+            num_epochs,
+            learning_rate,
+            batch_size,
+            gradient_accumulation_steps,
+            max_length,
+            self.lambda_weight,
+        )
         trainer.train()
-        
-        logger.info(f"Saving model to {output_dir}")
-        trainer.save_model(output_dir)
-        self.tokenizer.save_pretrained(output_dir)
-        
-        logger.info("Stage I training completed!")
-        logger.info(f"Model saved to: {output_dir}")
-    
-    def save_model(self, output_dir: str):
-        """Save the trained model."""
+        if trainer.is_world_process_zero():
+            trainer.save_model(output_dir)
+            self.tokenizer.save_pretrained(output_dir)
+        logger.info("Stage I checkpoint saved to %s", output_dir)
+        return trainer
+
+    def save_model(self, output_dir: str) -> None:
+        """
+        Save the current model and tokenizer.
+
+        Args:
+            output_dir: Destination directory.
+        """
+        if self.model is None:
+            raise RuntimeError("no model to save")
         self.model.save_pretrained(output_dir)
         self.tokenizer.save_pretrained(output_dir)
-        logger.info(f"Model saved to {output_dir}")
+        logger.info("Model saved to %s", output_dir)
